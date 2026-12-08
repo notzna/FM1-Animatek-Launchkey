@@ -3,6 +3,7 @@
  * Built on fm1-base's template (MPL-2.0, Charles Vestal).
  *
  * ATEK303 on the FM-1: the ATEK303 voice and the ATEK303 SEQ's acid pattern generator.
+ * Local mod (not Animatek's): a Novation Launchkey Mini MK3 layer, see LAUNCHKEY below input() and LAUNCHKEY.md.
  *
  *   PLAY            the sequencer runs / stops (internal clock, or MIDI clock when it comes in)
  *   SEQ             GENERATE: a new pattern (a new seed). With LOCK on: mutate all three layers. Running:
@@ -338,8 +339,24 @@ static struct {
     uint8_t was_gate;
     uint8_t out_note;                          /* the sequencer's note sounding on MIDI out, + 1 (0: none) */
     uint8_t out_ticks;                         /* MIDI clock out: the ticks sent into this step (6 a step) */
+    uint8_t start_wait;                        /* a MIDI start and no clock yet (a Launchkey's PLAY sends no clock) */
 } sq;
 static volatile uint32_t midi_count;
+
+/* LAUNCHKEY (local mod): what the render reads off MIDI in for the main loop (pads, pots, RECORD, notes for the
+ * step editor). One writer (the render), one reader (input()): kind | a << 8 | b << 16 */
+enum { LK_PAD, LK_POT, LK_REC, LK_NOTE, LK_BTN };
+#define LK_QN 64u
+static uint32_t lk_q[LK_QN];
+static volatile uint32_t lk_w, lk_r;
+static volatile uint8_t lk_edit;               /* the step editor is up (input() keeps it) */
+static void lk_push(uint32_t kind, uint32_t a, uint32_t b)
+{
+    if (lk_w - lk_r >= LK_QN)
+        return;                                /* full: dropped (a knob sends again as it moves) */
+    lk_q[lk_w % LK_QN] = kind | a << 8 | b << 16;
+    lk_w++;
+}
 
 static acid_params_t gen_params(void)
 {
@@ -437,21 +454,24 @@ static void seq_generate_now(void)
 }
 static volatile int8_t loaded_preset = -1;     /* the last one the render loaded, and a count the screen follows */
 static volatile uint8_t loaded_n;
-static void preset_apply(int a)                /* a preset, whole, but the page */
+static void preset_apply(int a)                /* a preset's SOUND (local mod): the voice, GATE and the effects. The
+                                                  sequence stays as it is: pattern, steps, scale, root, tempo, octave,
+                                                  LOCK and the pattern knobs (a preset still saves them all) */
 {
-    uint8_t page = set.page;
+    const settings_t *p;
     int k;
     if (a < 0 || a >= NPRESETS || !presets[a].used)
         return;
-    set = presets[a].s;
-    set.page = page;
+    p = &presets[a].s;
+    for (k = 0; k < AT_NPARAMS; k++)
+        set.param[k] = p->param[k];
+    set.seqk[SQ_GATE] = p->seqk[SQ_GATE];
+    for (k = 0; k < FX_NPARAMS; k++)
+        set.fx[k] = p->fx[k];
     for (k = 0; k < AT_NPARAMS; k++)
         at_set(&voice, k, set.param[k]);
     for (k = 0; k < FX_NPARAMS; k++)
         fx_set(k, set.fx[k]);
-    acid_sanitize_ex(&set.pattern, set.scale, 1);
-    sq.has_undo = 0;
-    seq_render_grid();
     loaded_preset = (int8_t)a;
     loaded_n++;
 }
@@ -471,6 +491,7 @@ static void seq_play(int on)
         midi_rt_out(0xFCu);
     sq.running = (uint8_t)on;
     if (!on) {
+        sq.start_wait = 0;
         if (sq.out_note) {                     /* the note out ends */
             midi_note_out(sq.out_note - 1, 0);
             sq.out_note = 0;
@@ -559,6 +580,13 @@ static void seq_chunk(uint32_t n)              /* the internal clock, n samples 
         sq.period = 15.0f / (float)(set.tempo < 30u ? 30u : set.tempo);   /* a sixteenth */
         if (sq.step_time >= sq.period)
             seq_next_step();
+    } else if (sq.start_wait && sq.now - sq.ext_last > (uint32_t)(SR * 0.15f)) {
+        /* LAUNCHKEY: a start with no clock after it (a controller's PLAY): the internal clock, as PLAY */
+        sq.start_wait = 0;
+        sq.ext = 0;
+        sq.running = 0;
+        seq_play(1);
+        return;
     } else if (sq.due_on && (int32_t)(sq.now - sq.due) >= 0) {   /* CLK OFFSET: the step held or guessed, now */
         sq.due_on = 0;
         if (sq.fired <= sq.clk_steps)          /* (never more than one ahead of the clock) */
@@ -589,6 +617,7 @@ static void seq_clock(uint32_t st)             /* render: MIDI realtime messages
         sq.ticks = 255;                        /* the clock after a start is the first step's own: the next
                                                 * step comes on the 7th, as a DAW counts (it wraps to 0 here) */
         sq.ext_last = sq.now;
+        sq.start_wait = 1;
     } else if (st == 0xFBu) {                  /* continue */
         sq.ext = 1;
         sq.running = 1;
@@ -596,8 +625,10 @@ static void seq_clock(uint32_t st)             /* render: MIDI realtime messages
         sq.fired = sq.clk_steps;
         sq.due_on = 0;
     } else if (st == 0xFCu) {                  /* stop */
+        sq.start_wait = 0;
         seq_play(0);
     } else if (st == 0xF8u) {
+        sq.start_wait = 0;
         sq.ext = 1;
         if (!sq.running)
             return;
@@ -755,10 +786,35 @@ static void midi_in(void)                      /* render: the packets that came 
                 seq_clock(st);
             continue;
         }
+        /* LAUNCHKEY (Mini MK3, standalone over TRS or USB): the pads in Drum mode (channel 10, notes 36..51), the
+         * pots in Custom mode (CC 21..28, any channel) and RECORD (CC 117, any channel), before the channel filter */
+        if (((st & 0xF0u) == 0x90u || (st & 0xF0u) == 0x80u) && (st & 15u) == 9u && d1 >= 36u && d1 <= 51u) {
+            lk_push(LK_PAD, d1 - 36u, (st & 0xF0u) == 0x90u && d2 ? 1u : 0u);
+            continue;
+        }
+        if ((st & 0xF0u) == 0xB0u && d1 >= 21u && d1 <= 28u) {
+            lk_push(LK_POT, d1 - 21u, d2);
+            continue;
+        }
+        if ((st & 0xF0u) == 0xB0u && (d1 == 104u || d1 == 105u)) {   /* the ">" button beside the pads: GLO; the one
+                                                                       under it (STOP SOLO MUTE): SAVE */
+            if (d2)
+                lk_push(LK_BTN, d1 == 104u ? B_GLO : B_SAVE, 0);
+            continue;
+        }
+        if ((st & 0xF0u) == 0xB0u && d1 == 117u) {
+            if (d2)
+                lk_push(LK_REC, 0, 0);
+            continue;
+        }
         if (opt.v[OP_MIDI_IN] && st < 0xF0u && (st & 15u) != opt.v[OP_MIDI_IN] - 1u)
             continue;                          /* OPTIONS: another channel */
         midi_count++;
-        if ((st & 0xF0u) == 0x90u && d2) {
+        if ((st & 0xF0u) == 0x90u && d2 && lk_edit) {   /* LAUNCHKEY: the step editor, as the FM-1's keys */
+            lk_push(LK_NOTE, d1, d2);
+            if (!sq.running)
+                held_on((int)d1, d2);          /* and hear it */
+        } else if ((st & 0xF0u) == 0x90u && d2) {
             if (sq.running)
                 set.root = (uint8_t)(d1 % 12u);
             else
@@ -865,12 +921,8 @@ static void app_render_events(void)
         } else if (kind == EV_OPTION)            /* OPTIONS: a fine-tuning choice into the voice */
             at_option(&voice, (int)a, (int)b);
         else if (kind == EV_LOAD && a < NPRESETS && presets[a].used) {
-            if (b)                             /* SEL or a key in the list: at once, running or not */
-                pend_preset = -1;
-            if (sq.running && sq.started && !b)
-                pend_preset = (int8_t)a;       /* on at the end of the pattern */
-            else
-                preset_apply((int)a);
+            pend_preset = -1;                  /* (local mod) the sound only: at once, running or not */
+            preset_apply((int)a);
         }
         q_r++;
     }
@@ -1559,10 +1611,197 @@ static void home_pages(void)                   /* HOME: the four sound pages in 
     ui.redraw = 1;
 }
 
+/* ------------------------------------------------------------ LAUNCHKEY --- */
+/* Local mod for a Novation Launchkey Mini MK3 (pads in Drum mode, pots in Custom mode):
+ *   pads, top row      the eight pages: VCF, VOICE, PATT, SEQ, DELAY, CHORUS, DRIVE, REVERB
+ *   pads, bottom row   PRESET -, PRESET +, GENERATE, MUTATE TIME, MUTATE NOTES, MUTATE ACC/SLIDE, UNDO, EDIT
+ *     in the editor    STEP <, STEP >, REST, TIE, ACC, SLIDE, UNDO, EDIT (leaves). ACC / SLIDE held while a key
+ *                      enters a note: that note with accent / slide; tapped alone: the step under the cursor
+ *   pots 1..4          CUTOFF, RESO, ENV MOD, DECAY, always
+ *   pots 5..8          the four knobs of the page on view (on VCF: the VOICE page's ACCENT, TUNE, WAVE, GATE)
+ *   keys               as the FM-1's: in the editor they enter the steps (and move on), else play or transpose
+ *   RECORD             the editor from step 1 (again: leaves it)
+ *   ">" (CC 104)       GLO: OPTIONS (again: closes them); STOP SOLO MUTE (CC 105): SAVE, as the FM-1's
+ *   PLAY               start / stop (a start with no MIDI clock after it runs on the internal clock) */
+static void px_range(int k, int32_t *lo, int32_t *hi);
+static void px_set(int k, int32_t v);
+/* the Launchkey's Drum mode, notes 36..51: two 4 x 2 blocks side by side, bottom row first. Pad 0..15: top row
+ * 0..7, bottom row 8..15, left to right */
+static const uint8_t LK_PAD_OF[16] = {8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15, 4, 5, 6, 7};
+static struct {
+    uint8_t acc_hold, acc_used, sld_hold, sld_used;   /* ACC / SLIDE pads held in the editor, and used by a key */
+    uint32_t vbtn;                             /* the FM-1's buttons pressed from the Launchkey, for one frame each */
+} lk;
+static void lk_edit_open(int from_start)
+{
+    ui.edit = 1;
+    ui.list = 0;
+    if (from_start || ui.cursor >= seq_len())
+        ui.cursor = 0;
+    ui.redraw = 1;
+    if (from_start)
+        app_say("REC", "STEP 1");
+}
+static void lk_preset(int d)                   /* the next / previous saved preset (running: at the pattern's end) */
+{
+    int c = pend_preset >= 0 ? pend_preset : cur_preset, n;
+    if (c < 0)
+        c = d > 0 ? -1 : 0;
+    for (n = 0; n < NPRESETS; n++) {
+        c = ((c + d) % NPRESETS + NPRESETS) % NPRESETS;
+        if (presets[c].used)
+            break;
+    }
+    if (n == NPRESETS) {
+        app_warn("PRESETS", "NONE SAVED");
+        return;
+    }
+    ui.list_cur = (int8_t)c;
+    post(EV_LOAD, (uint32_t)c, 0);
+    preset_say(c, "PRESET");
+}
+static void lk_step_note(int note)             /* a key in the editor: the step's note, then on to the next */
+{
+    int32_t base = 36 + 12 * (set.octave + 1) + set.root;
+    int32_t semi = note - base + 64;
+    post(EV_EDIT, ui.cursor, (uint32_t)ED_NOTE | (uint32_t)(semi < 0 ? 0 : semi > 127 ? 127 : semi) << 8);
+    if (lk.acc_hold || lk.sld_hold) {          /* ACC / SLIDE held: this note carries them */
+        post(EV_EDIT, ui.cursor, (uint32_t)(ED_SETART | ED_KEEP)
+                                 | (uint32_t)((lk.acc_hold ? 1u : 0u) | (lk.sld_hold ? 2u : 0u)) << 8);
+        lk.acc_used |= lk.acc_hold;
+        lk.sld_used |= lk.sld_hold;
+    }
+    edit_move(1);
+    set_dirty = 1;
+    ui.redraw = 1;
+}
+static void lk_pad(int pad, int down)
+{
+    if (ui.save || ui.opts)
+        return;                                /* the SAVE screen and OPTIONS keep the FM-1's buttons */
+    if (ui.edit && (pad == 12 || pad == 13)) { /* ACC / SLIDE: held for the keys, or tapped for the cursor's step */
+        uint8_t *hold = pad == 12 ? &lk.acc_hold : &lk.sld_hold, *used = pad == 12 ? &lk.acc_used : &lk.sld_used;
+        if (down) {
+            *hold = 1;
+            *used = 0;
+        } else if (*hold) {
+            *hold = 0;
+            if (!*used) {
+                post(EV_EDIT, ui.cursor, pad == 12 ? ED_ACC : ED_SLIDE);
+                set_dirty = 1;
+                ui.redraw = 1;
+            }
+        }
+        return;
+    }
+    if (!down)
+        return;
+    if (pad < 8) {                             /* a page */
+        set.page = (uint8_t)pad;
+        ui.edit = 0;
+        ui.list = 0;
+        set_dirty = 1;
+        ui.redraw = 1;
+        return;
+    }
+    if (ui.edit) {
+        switch (pad) {
+        case 8:
+        case 9:
+            edit_move(pad == 8 ? -1 : 1);
+            ui.redraw = 1;
+            break;
+        case 10:                               /* REST, TIE: the step, then on */
+        case 11:
+            post(EV_EDIT, ui.cursor, (uint32_t)ED_SETGATE | (pad == 10 ? 0u : 2u) << 8);
+            edit_move(1);
+            set_dirty = 1;
+            ui.redraw = 1;
+            break;
+        case 14:
+            post(EV_UNDO, 0, 0);
+            break;
+        case 15:
+            ui.edit = 0;
+            ui.redraw = 1;
+            break;
+        }
+        return;
+    }
+    switch (pad) {
+    case 8:
+    case 9:
+        lk_preset(pad == 8 ? -1 : 1);
+        break;
+    case 10:
+        post(EV_GENERATE, 0, 0);
+        set_dirty = 1;
+        break;
+    case 11:
+    case 12:
+    case 13:
+        post(EV_MUTATE, pad == 11 ? ACID_MUT_TIME : pad == 12 ? ACID_MUT_PITCH : ACID_MUT_ARTICULATION,
+             (uint32_t)view_base());
+        set_dirty = 1;
+        break;
+    case 14:
+        post(EV_UNDO, 0, 0);
+        break;
+    case 15:
+        lk_edit_open(0);
+        break;
+    }
+}
+static void lk_pot(int i, int v)               /* 0..127, as the knob's whole range */
+{
+    int page = i < 4 ? 0 : set.page == 0 ? 1 : set.page, kn = PAGE_KNOB[page][i & 3];
+    int32_t lo, hi;
+    char t[24];
+    if (kn == K_NONE)
+        return;
+    px_range(kn, &lo, &hi);
+    px_set(kn, lo + (v * (hi - lo) + 63) / 127);
+    if (ui.edit || ui.list || ui.opts || ui.save || page != set.page) {   /* not on view: say it */
+        knob_text(kn, t);
+        app_say(PAGE_NAME[page][i & 3], t);
+    }
+}
+static void lk_poll(void)                      /* main loop: what the Launchkey sent */
+{
+    while (lk_r != lk_w) {
+        uint32_t e = lk_q[lk_r % LK_QN], kind = e & 0xFFu, a = (e >> 8) & 0xFFu, b = e >> 16;
+        lk_r++;
+        if (kind == LK_PAD)
+            lk_pad(LK_PAD_OF[a & 15u], (int)b);
+        else if (kind == LK_POT)
+            lk_pot((int)a, (int)b);
+        else if (kind == LK_REC && !ui.save && !ui.opts) {
+            if (ui.edit) {
+                ui.edit = 0;
+                ui.redraw = 1;
+                app_say("REC", "OFF");
+            } else
+                lk_edit_open(1);
+        } else if (kind == LK_BTN)
+            lk.vbtn |= 1u << a;
+        else if (kind == LK_NOTE && ui.edit)
+            lk_step_note((int)a);
+    }
+    if (!ui.edit)
+        lk.acc_hold = lk.sld_hold = 0;
+    lk_edit = ui.edit;
+}
+
 static void input(void)
 {
     uint32_t keys, btn = plat_buttons(), k;
     int32_t e;
+    lk_poll();
+    {                                          /* a Launchkey button as the FM-1's: down this frame, up the next */
+        uint32_t now = lk.vbtn & ~ui.btn;
+        lk.vbtn &= ~now;
+        btn |= now;
+    }
     if (ui.loaded_seen != loaded_n) {          /* a preset went in (now, or at the end of the pattern) */
         ui.loaded_seen = loaded_n;
         cur_preset = loaded_preset;
@@ -1852,11 +2091,13 @@ static int32_t view_base(void)
 
 /* the page navigator at the foot: no lines, the tabs around the page with dots between them, the page in the theme's
  * colour, the others grey, and the page's number on the right ("2/8") */
-static const char *const PAGE_TAB[NPAGES] = {"VCF", "VOICE", "PATT", "SEQ", "DELAY", "CHOR", "DRIVE", "REVRB"};
-static void draw_nav(int32_t y)
+static const char *const PAGE_TAB[NPAGES] = {"VCF", "VOICE", "PATTERN", "SEQ", "DELAY", "CHORUS", "DRIVE", "REVERB"};
+static void draw_nav(int32_t y)                /* (local mod) the eight pages in two fixed rows, by pairs as the pads
+                                                  above them (VCF / VOICE, PATTERN / SEQ, DELAY / CHORUS, DRIVE /
+                                                  REVERB): nothing moves, the page on view is lit; its number at the right */
 {
-    const int32_t X0 = 10, GAP = 13, ty = y + 4;   /* GAP: a tab's end to the next one's start, its dot in the middle */
-    int32_t first, last, k, x, room, nw;
+    const int32_t X0 = 8, ROW = 15;
+    int32_t col_w[4], k, c, x, room, used = 0, gap, nw;
     char num[8], d[4];
     num[0] = 0;
     int_text((int32_t)set.page + 1, d);
@@ -1864,33 +2105,22 @@ static void draw_nav(int32_t y)
     text_cat(num, "/");
     int_text(NPAGES, d);
     text_cat(num, d);
-    nw = text_w(&FONT_XS, num);
-    room = 240 - X0 - nw - 16;                  /* the tabs' width, the number's kept clear */
-    first = last = set.page;                    /* as many tabs as fit, from the page outwards (the next one first) */
-    for (;;) {
-        int32_t w = 0, grown = 0;
-        for (k = first; k <= last; k++)
-            w += text_w(&FONT_XS, PAGE_TAB[k]) + (k > first ? GAP : 0);
-        if (last + 1 < NPAGES && w + GAP + text_w(&FONT_XS, PAGE_TAB[last + 1]) <= room) {
-            last++;
-            w += GAP + text_w(&FONT_XS, PAGE_TAB[last]);
-            grown = 1;
-        }
-        if (first > 0 && w + GAP + text_w(&FONT_XS, PAGE_TAB[first - 1]) <= room) {
-            first--;
-            grown = 1;
-        }
-        if (!grown)
-            break;
+    nw = text_w(&FONT_M, "8/8");               /* the widest: the columns never move */
+    for (c = 0; c < 4; c++) {
+        int32_t w0 = text_w(&FONT_XS, PAGE_TAB[2 * c]), w1 = text_w(&FONT_XS, PAGE_TAB[2 * c + 1]);
+        col_w[c] = w0 > w1 ? w0 : w1;
+        used += col_w[c];
     }
-    for (k = first, x = X0; k <= last; k++) {
-        if (k > first) {
-            cv_rect(x + GAP / 2 - 1, ty + 7, 2, 2, C_DIM);   /* the dot between two tabs */
-            x += GAP;
-        }
-        x = cv_text(x, ty, &FONT_XS, PAGE_TAB[k], k == set.page ? C_LOGO : C_GRAY);
+    room = 240 - X0 - nw - 8 - X0;
+    gap = (room - used) / 4;                   /* between the columns, and before the number */
+    if (gap < 4)
+        gap = 4;
+    for (c = 0, x = X0; c < 4; c++) {
+        for (k = 0; k < 2; k++)
+            cv_text(x, y + k * ROW, &FONT_XS, PAGE_TAB[2 * c + k], 2 * c + k == set.page ? C_LOGO : C_GRAY);
+        x += col_w[c] + gap;
     }
-    cv_text(240 - X0 - nw, ty, &FONT_XS, num, C_GRAY);
+    cv_text(240 - X0 - text_w(&FONT_M, num), y + 4, &FONT_M, num, C_GRAY);
 }
 
 /* the step editor: a piano roll of one octave (the pitch class, root included), the octave in the UP and
@@ -2897,12 +3127,12 @@ static void draw_lower(void)
         int32_t cx = i * 60 + 30;
         if (kn == K_NONE)
             continue;
-        dial_label(cx, 4, PAGE_NAME[set.page][i], C_GRAY, &FONT_XS, 58);
-        draw_dial((float)cx, 46.0f, 24.0f, knob_value(kn), C_LOGO);
+        dial_label(cx, 2, PAGE_NAME[set.page][i], C_GRAY, &FONT_XS, 58);
+        draw_dial((float)cx, 43.0f, 23.0f, knob_value(kn), C_LOGO);
         knob_text(kn, t);
-        dial_label(cx, 76, t, C_HI, &FONT_B, 58);
+        dial_label(cx, 71, t, C_HI, &FONT_B, 58);
     }
-    draw_nav(104);
+    draw_nav(95);
 }
 
 static void draw(void)
@@ -4164,6 +4394,8 @@ int app_expect(const char *what, int *got)
         *got = (int)(set.param[AT_ENVMOD] * 100.0f + 0.5f);
     else if (!strcmp(what, "running"))
         *got = sq.running;
+    else if (!strcmp(what, "ext"))            /* following MIDI clock */
+        *got = sq.ext;
     else if (!strcmp(what, "step"))
         *got = sq.step;
     else if (!strcmp(what, "seed"))

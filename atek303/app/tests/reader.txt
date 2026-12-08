@@ -97,9 +97,9 @@ wait 500
 turn PRESET 1
 wait 800
 said LOADED
-# sonando, espera al final del patrón
+# sonando: (mod local) el sonido entra al momento
 tap PLAY
 wait 300
 turn PRESET 1
 wait 500
-said NEXT, AT THE END OF THE PATTERN
+said LOADED

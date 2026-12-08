@@ -118,7 +118,7 @@ expect listcur 0
 expect preset 0
 expect cutoff 30
 expect tempo 125
-# en marcha, el cambio espera al final del patrón, como en un 303
+# (mod local) un preset trae solo el sonido: en marcha entra al momento y la secuencia (tempo incluido) se queda
 tap HOME
 wait 30
 tap PLAY
@@ -127,19 +127,15 @@ turn PRESET 1
 wait 60
 turn PRESET 1
 wait 30
-expect pending 1
-expect preset 0
-expect tempo 125
-shot next.png
-wait 2000
 expect pending -1
 expect preset 1
-expect tempo 130
-# parado, entra al momento (la lista sigue abierta)
+expect tempo 125
+shot next.png
+# parado, igual
 tap PLAY
 wait 60
 turn PRESET 1
 wait 30
 expect pending -1
 expect preset 2
-expect tempo 120
+expect tempo 125

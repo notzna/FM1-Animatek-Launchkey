@@ -1,0 +1,174 @@
+# LAUNCHKEY (mod local): pady w trybie Drum (kanał 10, nuty 36..51), gałki CC 21..28, RECORD CC 117, PLAY = Start
+#   app/build/host/atek303_host app/tests/launchkey.txt app/build/host
+# Pady: górny rząd 40 41 42 43 48 49 50 51 = strony 0..7; dolny 36 37 38 39 44 45 46 47
+wait 600
+expect page 0
+# --- strony z górnego rzędu
+midi 99 30 7F
+midi 89 30 00
+wait 30
+expect page 4
+midi 99 2B 64
+midi 99 2B 00
+wait 30
+expect page 3
+midi 99 28 7F
+midi 99 28 00
+wait 30
+expect page 0
+# --- gałki 1-4: CUTOFF, RESO, ENV MOD, DECAY zawsze (dowolny kanał)
+midi B0 15 00
+wait 30
+expect cutoff 0
+midi BF 16 7F
+wait 30
+expect reso 100
+# --- gałki 5-8 idą za stroną: na SEQ gałka 7 = TEMPO
+midi 99 2B 7F
+wait 30
+expect page 3
+midi B0 1B 7F
+wait 30
+expect tempo 300
+midi B0 1B 00
+wait 30
+expect tempo 30
+midi B0 1B 40
+wait 30
+expect tempo 166
+# na VCF gałki 5-8 to strona VOICE (bez skoków po stronie)
+midi 99 28 7F
+wait 30
+expect page 0
+# --- RECORD: edytor od kroku 1, klawisze wpisują nuty
+midi BF 75 7F
+midi BF 75 00
+wait 30
+expect edit 1
+expect cursor 0
+midi 90 3C 64
+midi 90 3C 00
+wait 30
+expect gate0 1
+expect semi0 24
+expect cursor 1
+# ACC trzymany + klawisz: nuta z akcentem; puszczenie nie przełącza
+midi 99 2C 7F
+wait 10
+midi 90 3E 64
+midi 80 3E 00
+wait 10
+midi 99 2C 00
+wait 30
+expect semi1 26
+expect acc1 1
+expect sld1 0
+expect cursor 2
+# REST i dalej
+midi 99 26 7F
+midi 99 26 00
+wait 30
+expect gate2 0
+expect cursor 3
+# nuta, potem TIE
+midi 90 40 64
+midi 90 40 00
+wait 30
+expect semi3 28
+midi 99 27 7F
+midi 99 27 00
+wait 30
+expect gate4 2
+expect cursor 5
+# STEP < dwa razy (na krok 3), SLIDE stuknięty: slide na kroku pod kursorem
+midi 99 24 7F
+midi 99 24 00
+midi 99 24 7F
+midi 99 24 00
+wait 30
+expect cursor 3
+midi 99 2D 7F
+wait 10
+midi 99 2D 00
+wait 30
+expect sld3 1
+# UNDO cofa ostatnią zmianę
+midi 99 2E 7F
+midi 99 2E 00
+wait 30
+expect sld3 0
+expect semi3 28
+# RECORD jeszcze raz: wyjście
+midi BF 75 7F
+wait 30
+expect edit 0
+# --- presety: + od zera (nic nie wczytane), potem + i -
+midi 99 25 7F
+wait 60
+expect preset 0
+midi 99 25 7F
+wait 60
+expect preset 1
+midi 99 24 7F
+wait 60
+expect preset 0
+# preset = tylko brzmienie: wpisane kroki i tempo zostają
+expect semi0 24
+expect acc1 1
+expect gate2 0
+expect tempo 166
+# --- PLAY z Launchkeya: Start bez zegara = własny zegar
+midi FA
+wait 300
+expect running 1
+expect ext 0
+# klawisz przy grającym sekwencerze: transpozycja jak na FM-1
+midi 90 3E 64
+midi 90 3E 00
+wait 30
+expect root 2
+# EDIT z padu przy grającym: klawisz wpisuje krok, nie transponuje
+midi 99 2F 7F
+wait 30
+expect edit 1
+midi 90 43 64
+midi 90 43 00
+wait 30
+expect root 2
+expect edit 1
+# pad strony zamyka edytor
+midi 99 29 7F
+wait 30
+expect edit 0
+expect page 1
+midi FC
+wait 30
+expect running 0
+# --- zegar z DAW dalej działa: Start + zegar = zewnętrzny
+midi FA
+wait 5
+midi F8
+wait 18
+midi F8
+wait 200
+expect running 1
+expect ext 1
+midi FC
+wait 30
+expect running 0
+# --- przycisk ">" przy padach (CC 104) = GLO, drugi raz zamyka; STOP SOLO MUTE (CC 105) = SAVE
+midi BF 68 7F
+midi BF 68 00
+wait 60
+expect opts 1
+midi BF 68 7F
+midi BF 68 00
+wait 60
+expect opts 0
+midi BF 69 7F
+midi BF 69 00
+wait 60
+expect save 1
+midi BF 69 7F
+wait 60
+expect save 2
