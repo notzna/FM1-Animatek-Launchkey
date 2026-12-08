@@ -1,0 +1,31 @@
+name: Zbuduj ATEK303 + Launchkey
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    uses: zvenson/fm1-build/.github/workflows/build.yml@v1
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    with:
+      sdk: true
+      tests-block: true
+      build: |
+        set -euo pipefail
+        git submodule update --init --recursive
+        sudo apt-get install -y -qq libfribidi0
+        cd atek303
+        sh build.sh
+      test: |
+        set -euo pipefail
+        cd atek303
+        sh run_tests.sh
+      packages: atek303/app/build/*.fwsc
